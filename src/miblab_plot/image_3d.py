@@ -223,6 +223,7 @@ def mosaic_overlay(
         vmin=None,
         vmax=None,
         opacity=0.6,
+        colors=None
     ):
 
     # Set defaults color window
@@ -232,7 +233,8 @@ def mosaic_overlay(
         vmax=np.mean(img) + 2 * np.std(img)
 
     # Define RGBA colors (R, G, B, Alpha) — alpha controls transparency
-    colors = get_distinct_colors(rois, colormap=colormap, opacity=opacity)
+    if colors is None:
+        colors = get_distinct_colors(rois, colormap=colormap, opacity=opacity)
 
     # Get all masks as boolean arrays
     masks = [m.astype(bool) for m in rois.values()]
