@@ -24,7 +24,7 @@ def db_mosaic(series_to_display, pngfile, title="Center slices"):
     aspect_ratio = 16/9
     nrows = int(np.ceil(np.sqrt(n_imgs / aspect_ratio)))
     ncols = int(np.ceil(aspect_ratio * nrows))
-    fig, ax = plt.subplots(nrows=nrows, ncols=ncols, gridspec_kw = {'wspace':0, 'hspace':0}, figsize=(ncols, nrows), dpi=300)
+    fig, ax = plt.subplots(nrows=nrows, ncols=ncols, squeeze=False, gridspec_kw = {'wspace':0, 'hspace':0}, figsize=(ncols, nrows), dpi=300)
 
     i=0
     for row in tqdm(ax, desc='Building png'):
@@ -211,19 +211,42 @@ def checkerboard(fixed: np.ndarray, coreg: np.ndarray, square_size: int) -> np.n
     
     return checker
 
-
+def _label_to_binary_masks(label_image, background_value=0):
+    """
+    Converts a label image into a list of binary masks.
+    
+    Parameters:
+    - label_image (np.ndarray): 2D array of labels.
+    - background_value (int): Value representing the background to ignore.
+    
+    Returns:
+    - dict: A dict of label: 2D binary mask pairs.
+    """
+    # Find all unique labels excluding the background
+    unique_labels = np.unique(label_image)
+    unique_labels = unique_labels[unique_labels != background_value]
+    
+    masks = {}
+    for label in unique_labels:
+        # Create a binary mask for the current label
+        mask = (label_image == label).astype(bool)
+        masks[label] = mask
+        
+    return masks
 
 def mosaic_overlay(
-        img, 
-        rois, 
-        file, 
+        img: np.ndarray, # background greyscale image
+        rois: dict | np.ndarray, # Dictionary with masks or label image
+        file: str=None, 
         colormap='tab20', 
         aspect_ratio=1.8, 
         margin=None,
         vmin=None,
         vmax=None,
         opacity=0.6,
-        colors=None
+        colors=None,
+        show=False,
+        verbose=1,
     ):
 
     # Set defaults color window
@@ -231,6 +254,12 @@ def mosaic_overlay(
         vmin=0
     if vmax is None:
         vmax=np.mean(img) + 2 * np.std(img)
+
+    # Convert label image to dictionary of masks
+    if not isinstance(rois, dict):
+        rois = _label_to_binary_masks(rois, background_value=0)
+        if rois == {}:
+            raise ValueError("Empty label image: nothing to overlay here..")
 
     # Define RGBA colors (R, G, B, Alpha) — alpha controls transparency
     if colors is None:
@@ -244,7 +273,7 @@ def mosaic_overlay(
     for i in range(1, len(masks)):
         all_masks = np.logical_or(all_masks, masks[i])
     if np.sum(all_masks)==0:
-        raise ValueError('Empty masks')
+        raise ValueError('Empty masks: nothing to overlay here.')
     
     # Find corners of cropped mask
     for x0 in range(all_masks.shape[0]):
@@ -303,7 +332,7 @@ def mosaic_overlay(
 
     # Build figure
     i = 0
-    for row in tqdm(ax, desc='Building png'):
+    for row in tqdm(ax, desc='Building png', disable=verbose==0):
         for col in row:
 
             col.set_xticklabels([])
@@ -332,8 +361,14 @@ def mosaic_overlay(
             i += 1
 
     # fig.suptitle('Mask overlay', fontsize=14)
-    fig.savefig(file, bbox_inches='tight', pad_inches=0)
-    plt.close()
+    if file is None:
+        plt.show()
+    else:
+        fig.savefig(file, bbox_inches='tight', pad_inches=0)
+        if show:
+            plt.show()
+        else:
+            plt.close(fig)
 
 
 
