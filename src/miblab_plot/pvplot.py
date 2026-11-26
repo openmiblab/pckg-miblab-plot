@@ -3,6 +3,7 @@ from typing import Union
 import platform
 
 import numpy as np
+from scipy.ndimage import gaussian_filter
 from tqdm import tqdm
 import pyvista as pv
 import dbdicom as db
@@ -27,6 +28,135 @@ def setup_rendering_env():
 
 
 setup_rendering_env()
+
+
+
+def _make_surface(mask, spacing=(1.0, 1.0, 1.0), gauss=1.0, smooth_iter=20):
+    """Maak een glad oppervlak van een binair masker.
+
+    gauss       : sigma (in voxels) van de Gaussian op het volume (0 = uit)
+    smooth_iter : aantal Taubin-iteraties op het oppervlak (0 = uit)
+    """
+    mask = mask.astype(np.float32)
+
+    # 1 voxel padding zodat oppervlakken aan de rand van het beeld gesloten zijn
+    mask = np.pad(mask, 1)
+
+    if gauss > 0 and mask.any():
+        mask = gaussian_filter(mask, sigma=gauss)
+
+    vol = pv.wrap(mask)
+    vol.spacing = list(spacing)
+    vol.origin = tuple(-s for s in spacing)  # compenseert de padding
+    surf = vol.contour(isosurfaces=[0.5])
+
+    if smooth_iter > 0 and surf.n_points > 0:
+        surf = surf.smooth_taubin(n_iter=smooth_iter, pass_band=0.1)
+    return surf
+
+
+def rotating_mosaics_da(dir_output, masks: list, labels=None, chunksize=None, nviews=25,
+                        columns=None, rows=None, colors=None, gauss=1.0, smooth_iter=20):
+    # masks - list of numpy, zarr or dask arrays (or lazy objects supporting [:])
+    # colors - optional list of colors (one per mask); default is 'lightblue' for all
+    # gauss - sigma (voxels) of Gaussian smoothing on the volume (0 = off)
+    # smooth_iter - Taubin smoothing iterations on the surface (0 = off)
+    if labels is None:
+        labels = [str(i) for i in range(len(masks))]
+    if chunksize is None:
+        chunksize = len(masks)
+    os.makedirs(dir_output, exist_ok=True)
+
+    # Split into numbered chunks
+    def chunk_list(lst, size):
+        chunks = [lst[i:i+size] for i in range(0, len(lst), size)]
+        return list(enumerate(chunks))
+
+    mask_chunks = chunk_list(masks, chunksize)
+    label_chunks = chunk_list(labels, chunksize)
+    color_chunks = chunk_list(colors, chunksize) if colors is not None else [(i, None) for i, _ in mask_chunks]
+
+    # Define view points
+    angles = np.linspace(0, 2*np.pi, nviews)
+    dirs = [(np.cos(a), np.sin(a), 0.0) for a in angles]  # rotate around z
+    dirs += [(np.cos(a), 0.0, np.sin(a)) for a in angles]  # rotate around y
+
+    # Save mosaics for each chunk and view
+    for mask_chunk, label_chunk, color_chunk in tqdm(
+        zip(mask_chunks, label_chunks, color_chunks),
+        total=len(label_chunks),
+        desc='Building chunk of mosaics',
+    ):
+        chunk_idx = mask_chunk[0]
+        names = [f"group_{str(chunk_idx).zfill(2)}_{i:02d}.png" for i in range(len(dirs))]
+        directions = {vec: os.path.join(dir_output, name) for name, vec in zip(names, dirs)}
+        multiple_mosaic_masks_da(
+            mask_chunk[1], directions, label_chunk[1],
+            columns=columns, rows=rows, colors=color_chunk[1],
+            gauss=gauss, smooth_iter=smooth_iter,
+        )
+
+
+def multiple_mosaic_masks_da(masks: list, directions: dict, labels, columns=None, rows=None,
+                             colors=None, gauss=1.0, smooth_iter=20):
+    # Plot settings
+    width, height = 150, 150
+    aspect_ratio = 16/9
+
+    n_mosaics = len(masks)
+    ncols = columns if columns else int(np.ceil(np.sqrt((height*n_mosaics)/(aspect_ratio*width))))
+    nrows = rows if rows else int(np.ceil(n_mosaics/ncols))
+
+    # Surfaces één keer berekenen; daarna per kijkhoek renderen (1 plotter tegelijk in RAM)
+    surfaces = []
+    for mask_series in tqdm(masks, desc="Pre-calculating Surfaces"):
+        mask_norm = mask_series[:].astype(bool)
+        spacing = getattr(mask_series, 'spacing', (1.0, 1.0, 1.0))
+        surfaces.append(_make_surface(mask_norm, spacing, gauss, smooth_iter))
+        del mask_norm
+
+    # Now render each view angle
+    for vec, file_path in tqdm(directions.items(), desc="Rendering Views"):
+        plotter = pv.Plotter(
+            window_size=(ncols*width, nrows*height),
+            shape=(nrows, ncols),
+            border=False,
+            off_screen=pv.OFF_SCREEN,
+        )
+        plotter.background_color = 'white'
+
+        for i, surf in enumerate(surfaces):
+            row, col = divmod(i, ncols)
+            if row >= nrows:
+                break  # Safety break
+
+            # A simple up vector (0,0,1) is usually more stable across views
+            up = (0, 0, 1)
+
+            plotter.subplot(row, col)
+            if labels is not None:
+                plotter.add_text(labels[i], font_size=6, color='black')
+
+            # Catch empty masks
+            if surf.n_points > 0:
+                distance = surf.length * 2.5
+                center = list(surf.center)
+                pos = center + distance * np.array(vec)
+
+                color = colors[i] if colors is not None else 'lightblue'
+                plotter.add_mesh(surf, color=color, smooth_shading=True)
+                plotter.camera_position = [pos, center, up]
+            else:
+                plotter.add_text("Empty Mask", font_size=5, color='gray')
+
+        # 1. Initialize the window in the background
+        plotter.show(auto_close=False, interactive=False, interactive_update=True)
+
+        # 2. Capture the pixels
+        plotter.screenshot(file_path)
+
+        # 3. Destroy the plotter immediately
+        plotter.close()
 
 
 def mosaic_masks_dcm(masks, imagefile, labels=None, view_vector=(1, 0, 0)):
@@ -153,112 +283,6 @@ def rotating_masks_grid(
         plotter.screenshot(file)
         plotter.close() # CRITICAL: Releases the GPU and RAM buffers
         del plotter
-
-
-
-
-def rotating_mosaics_da(dir_output, masks:list, labels=None, chunksize=None, nviews=25, columns=None, rows=None):
-    # masks - list of numpy or dask arrays
-    if labels is None:
-        labels = [str(i) for i in range(len(masks))]
-    if chunksize is None:
-        chunksize = len(masks)
-    os.makedirs(dir_output, exist_ok=True)
-
-    # Split into numbered chunks
-    def chunk_list(lst, size):
-        chunks = [lst[i:i+size] for i in range(0, len(lst), size)]
-        return list(enumerate(chunks))
-     
-    mask_chunks = chunk_list(masks, chunksize)
-    label_chunks = chunk_list(labels, chunksize)
-
-    # Define view points
-    angles = np.linspace(0, 2*np.pi, nviews)
-    dirs = [(np.cos(a), np.sin(a), 0.0) for a in angles] # rotate around z
-    dirs += [(np.cos(a), 0.0, np.sin(a)) for a in angles] # rotate around y
-
-    # Save mosaics for each chunk and view
-    for mask_chunk, label_chunk in tqdm(zip(mask_chunks, label_chunks), total=len(label_chunks), desc='Building chunk of mosaics'):
-        chunk_idx = mask_chunk[0]
-        names = [f"group_{str(chunk_idx).zfill(2)}_{i:02d}.png" for i in range(len(dirs))]
-        directions = {vec: os.path.join(dir_output, name) for name, vec in zip(names, dirs)}
-        multiple_mosaic_masks_da(mask_chunk[1], directions, label_chunk[1], columns=columns, rows=rows)
-        
-def multiple_mosaic_masks_da(masks: list, directions: dict, labels, columns=None, rows=None):
-    # Plot settings
-    width, height = 150, 150
-    aspect_ratio = 16/9
-
-    n_mosaics = len(masks)
-    ncols = columns if columns else int(np.ceil(np.sqrt((height*n_mosaics)/(aspect_ratio*width))))
-    nrows = rows if rows else int(np.ceil(n_mosaics/ncols))
-
-    # We loop through DIRECTIONS first. This keeps only ONE plotter in RAM at a time.
-    # To avoid re-computing the Spline/RBF surface 50 times per mask, 
-    # we pre-calculate the surfaces once.
-    
-    surfaces = []
-    for mask_series in tqdm(masks, desc="Pre-calculating Surfaces"):
-        
-        mask_norm = mask_series[:].astype(bool)
-        
-        vol = pv.wrap(mask_norm.astype(np.float32))
-        vol.spacing = [1.0, 1.0, 1.0]
-        surf = vol.contour(isosurfaces=[0.5])
-        surfaces.append(surf)
-        del vol # Clear RAM
-    
-    # Now render each view angle
-    for vec, file_path in tqdm(directions.items(), desc="Rendering Views"):
-        plotter = pv.Plotter(
-            window_size=(ncols*width, nrows*height), 
-            shape=(nrows, ncols), 
-            border=False, 
-            off_screen=pv.OFF_SCREEN,
-        )
-        plotter.background_color = 'white'
-
-        for i, surf in enumerate(surfaces):
-            row, col = divmod(i, ncols)
-            if row >= nrows: break # Safety break
-
-            # Camera Position
-            distance = surf.length * 2.0
-            center = list(surf.center)
-            pos = center + distance * np.array(vec)
-            
-            # Using a simple up vector (0,0,1) is usually more stable across views
-            # unless you have a specific requirement for the _camera_up_from_direction
-            up = (0, 0, 1) 
-
-            plotter.subplot(row, col)
-            if labels is not None:
-                plotter.add_text(labels[i], font_size=6, color='black')
-
-            # Catch empty masks
-            if surf.n_points > 0:
-                # Only calculate camera and add mesh if points exist
-                distance = surf.length * 2.5
-                center = list(surf.center)
-                pos = center + distance * np.array(vec)
-                
-                plotter.add_mesh(surf, color='lightblue', smooth_shading=True)
-                plotter.camera_position = [pos, center, up]
-            else:
-                # Optional: Add placeholder text so you know it was empty
-                plotter.add_text("Empty Mask", font_size=5, color='gray')
-                
-        # 1. Initialize the window in the background
-        plotter.show(auto_close=False, interactive=False, interactive_update=True)
-        
-        # 2. Capture the pixels
-        plotter.screenshot(file_path)
-        
-        # 3. Destroy the plotter immediately
-        plotter.close()
-
-
 
 def rotating_mosaics_npz(dir_output, masks:list, labels=None, chunksize=None, nviews=25, columns=None, rows=None):
 

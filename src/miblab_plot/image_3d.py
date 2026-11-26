@@ -74,6 +74,13 @@ def get_distinct_colors(rois, colormap='jet', opacity=0.6):
         colors = [[1, 0, 0, opacity], [0, 1, 0, opacity]]
     elif len(rois)==3:
         colors = [[1, 0, 0, opacity], [0, 1, 0, opacity], [0, 0, 1, opacity]]
+    elif len(rois) == 4:
+        colors = [
+            [1.0, 0.0, 0.0, opacity],   # red
+            [0.0, 1.0, 0.0, opacity],   # green
+            [0.0, 0.4, 1.0, opacity],   # blue (slightly lightened so it reads on dark grey)
+            [1.0, 0.9, 0.0, opacity],   # yellow
+        ]
     else:
         n = len(rois)
         #cmap = cm.get_cmap(colormap, n)
